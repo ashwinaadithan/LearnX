@@ -1,0 +1,256 @@
+version: '3.8'
+
+services:
+  # PostgreSQL (Neon local alternative)
+  postgres:
+    image: postgres:15-alpine
+    container_name: learnx_postgres
+    environment:
+      POSTGRES_DB: learnx
+      POSTGRES_USER: learnx_user
+      POSTGRES_PASSWORD: learnx_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U learnx_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis
+  redis:
+    image: redis:7-alpine
+    container_name: learnx_redis
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Milvus (Vector Store)
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.5
+    container_name: learnx_etcd
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    volumes:
+      - etcd_data:/etcd
+    command: etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+
+  minio:
+    image: minio/minio:latest
+    container_name: learnx_minio
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/minio_data
+    command: minio server /minio_data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  milvus:
+    image: milvusdb/milvus:v2.3.0
+    container_name: learnx_milvus
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    volumes:
+      - milvus_data:/var/lib/milvus
+    depends_on:
+      - etcd
+      - minio
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  # RabbitMQ (Celery broker)
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: learnx_rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ClickHouse (Analytics)
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    container_name: learnx_clickhouse
+    ports:
+      - "8123:8123"
+      - "9440:9440"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+
+  # LearnX API
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: learnx_api
+    environment:
+      - DATABASE_URL=postgresql://learnx_user:learnx_password@postgres:5432/learnx
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=amqp://guest:guest@rabbitmq:5672//
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - MILVUS_HOST=milvus
+      - MILVUS_PORT=19530
+      - S3_ENDPOINT=http://minio:9000
+      - S3_ACCESS_KEY=minioadmin
+      - S3_SECRET_KEY=minioadmin
+      - CLICKHOUSE_HOST=clickhouse
+      - DEEPSEEK_API_URL=http://deepseek:8001/v1
+      - VALIDATOR_API_URL=http://validator:8002/v1
+      - EMBEDDING_API_URL=http://embedding:8003/v1
+      - DEBUG=true
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - redis
+      - milvus
+      - rabbitmq
+    command: python -m learnx.main
+    volumes:
+      - ./src:/app/src
+
+  # Celery Worker
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: learnx_worker
+    environment:
+      - DATABASE_URL=postgresql://learnx_user:learnx_password@postgres:5432/learnx
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=amqp://guest:guest@rabbitmq:5672//
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - MILVUS_HOST=milvus
+      - DEEPSEEK_API_URL=http://deepseek:8001/v1
+      - VALIDATOR_API_URL=http://validator:8002/v1
+      - EMBEDDING_API_URL=http://embedding:8003/v1
+    depends_on:
+      - postgres
+      - redis
+      - rabbitmq
+      - milvus
+    command: celery -A learnx.infrastructure.queue.celery_app worker --loglevel=info --concurrency=4
+    volumes:
+      - ./src:/app/src
+
+  # Celery Beat (Periodic tasks)
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: learnx_beat
+    environment:
+      - DATABASE_URL=postgresql://learnx_user:learnx_password@postgres:5432/learnx
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=amqp://guest:guest@rabbitmq:5672//
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+    depends_on:
+      - postgres
+      - redis
+      - rabbitmq
+    command: celery -A learnx.infrastructure.queue.celery_app beat --loglevel=info
+    volumes:
+      - ./src:/app/src
+
+  # Prometheus (Metrics)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: learnx_prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+
+  # Grafana (Visualization)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: learnx_grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+  # Mock LLM Services (for development)
+  deepseek:
+    image: nginx:alpine
+    container_name: learnx_deepseek_mock
+    ports:
+      - "8001:80"
+    # In production, replace with actual Deepseek deployment
+
+  validator:
+    image: nginx:alpine
+    container_name: learnx_validator_mock
+    ports:
+      - "8002:80"
+    # In production, replace with actual validator deployment
+
+  embedding:
+    image: nginx:alpine
+    container_name: learnx_embedding_mock
+    ports:
+      - "8003:80"
+    # In production, replace with actual embedding deployment
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
+  milvus_data:
+  etcd_data:
+  minio_data:
+  clickhouse_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  default:
+    name: learnx_network
